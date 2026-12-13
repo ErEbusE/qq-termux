@@ -1,0 +1,226 @@
+#!/data/data/com.termux/files/usr/bin/python3 -I
+"""Run Linux QQ with private glibc libraries and an optional managed X11 display."""
+
+import argparse
+import fcntl
+import os
+from pathlib import Path
+import secrets
+import signal
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent
+APP = ROOT / 'opt/QQ'
+USR = ROOT / 'libs/usr'
+LIB = USR / 'lib/aarch64-linux-gnu'
+SHARE = USR / 'share'
+PREFIX = Path(os.environ['PREFIX'])
+GLIBC = PREFIX / 'glibc/lib'
+LOADER = GLIBC / 'ld-linux-aarch64.so.1'
+TMP = PREFIX / 'tmp'
+LOCK = PREFIX / 'var/run/qq-termux.lock'
+PROFILE = Path.home() / '.local/share/qq-termux'
+LIBPATH = f'{LIB}:{LIB}/pulseaudio'
+VERSION = (ROOT / 'VERSION').read_text().strip()
+
+
+def check():
+    print(f'Linux QQ {VERSION} / arm64')
+    for binary in (APP / 'qq', APP / 'chrome_crashpad_handler', APP / 'resources/app/wrapper.node',
+                   APP / 'resources/app/avsdk/libAVSDKPlugin.so'):
+        if binary.parent == APP:
+            interp = sp.check_output(['patchelf', '--print-interpreter', binary], text=True)
+            if interp.strip() != str(LOADER):
+                raise RuntimeError(f'{binary.name} 的解释器异常，请重新安装。')
+        libs = sp.check_output([LOADER, '--list', binary], text=True, env={'LD_LIBRARY_PATH': LIBPATH})
+        if binary.name == 'qq' and f'libxcb.so.1 => {GLIBC}/libxcb.so.1 ' not in libs:
+            raise RuntimeError('没有加载 Termux 版 libxcb-glibc，无法连接 X11。')
+        print(f'  OK  {binary.name}')
+    if not (SHARE / 'glib-2.0/schemas/gschemas.compiled').is_file():
+        raise RuntimeError('缺少 GSettings 数据，请重新安装。')
+
+
+def app_env(display, auth, home, run):
+    # Do not pass Termux's Bionic LD_PRELOAD or arbitrary shell variables to QQ.
+    env = {k: os.environ[k] for k in ('PREFIX', 'PULSE_SERVER', 'PULSE_COOKIE',
+           'TERMUX__USER_ID', 'USER', 'LOGNAME') if k in os.environ}
+    env.update(DISPLAY=display, XAUTHORITY=auth, HOME=home, TMPDIR=run,
+               PATH=f'{PREFIX}/bin:/system/bin', XDG_RUNTIME_DIR=run,
+               XDG_CONFIG_HOME=home / '.config', XDG_DATA_HOME=home / '.local/share',
+               XDG_CACHE_HOME=home / '.cache', XDG_STATE_HOME=home / '.local/state',
+               LD_LIBRARY_PATH=LIBPATH, XDG_DATA_DIRS=SHARE, XKB_CONFIG_ROOT=SHARE / 'X11/xkb',
+               GSETTINGS_SCHEMA_DIR=SHARE / 'glib-2.0/schemas', GSETTINGS_BACKEND='memory',
+               GDK_BACKEND='x11', NO_AT_BRIDGE='1', FONTCONFIG_FILE=ROOT / 'fonts.conf',
+               LC_ALL='C.UTF-8', LANG='C.UTF-8', SSL_CERT_FILE=PREFIX / 'etc/tls/cert.pem',
+               ALSA_CONFIG_PATH=SHARE / 'alsa/alsa.conf')
+    zone = sp.check_output(['getprop', 'persist.sys.timezone'], text=True).strip()
+    if zone and (SHARE / 'zoneinfo' / zone).is_file():
+        env['TZ'] = zone
+        env['TZDIR'] = SHARE / 'zoneinfo'
+    return env
+
+
+def show_x11():
+    sp.run(['am', 'start', '--user', os.environ.get('TERMUX__USER_ID', '0'), '-n',
+            'com.termux.x11/com.termux.x11.MainActivity', '-d', 'qq'], stdout=sp.DEVNULL)
+
+
+def spawn(argv, **kwargs):
+    # exec, not another supervisor. Ask the kernel to signal direct children
+    # if Android removes the launcher without running its finally block.
+    return sp.Popen([PREFIX / 'bin/setpriv', '--pdeathsig', 'TERM', '--', *argv],
+                    start_new_session=True, stdin=sp.DEVNULL, **kwargs)
+
+
+def terminate(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=6)
+        except sp.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def window(env, *args):
+    result = sp.run(['xwininfo', *args], env=env, stdout=sp.PIPE, stderr=sp.DEVNULL,
+                    timeout=3, text=True, errors='replace')
+    return result.stdout if result.returncode == 0 else ''
+
+
+def start_display(opts, run, children):
+    display = os.environ.get('DISPLAY')
+    if display and not opts.smoke:
+        if not window(os.environ, '-root'):
+            raise RuntimeError(f'无法连接 DISPLAY={display}，可执行 unset DISPLAY 后重试。')
+        return display, os.environ.get('XAUTHORITY', Path.home() / '.Xauthority')
+
+    for n in range(31, 100):
+        if not (TMP / f'.X11-unix/X{n}').exists() and not (TMP / f'.X{n}-lock').exists():
+            display = f':{n}'
+            break
+    else:
+        raise RuntimeError('未找到空闲的 X11 显示编号。')
+    auth = run / 'Xauthority'
+    auth.touch(mode=0o600)
+    env = dict(os.environ, DISPLAY=display, XAUTHORITY=str(auth), TMPDIR=str(TMP))
+    env.pop('TERMUX_X11_XSTARTUP', None)
+    sp.run(['xauth', '-q'], env=env, input=f'add {display} . {secrets.token_hex(16)}\n',
+           text=True, check=True)
+    argv = (['Xvfb', display, '-screen', '0', '1200x840x24'] if opts.smoke else
+            ['termux-x11', display, '-tag', 'qq'])
+    if opts.legacy and not opts.smoke:
+        argv.append('-legacy-drawing')
+    server = spawn([*argv, '-auth', auth, '-nolisten', 'tcp', '-noreset'], env=env)
+    children.append(server)
+    for _ in range(100):
+        if server.poll() is not None:
+            break
+        if (TMP / f'.X11-unix/X{n}').exists() and window(env, '-root'):
+            if not opts.smoke:
+                children.append(spawn(['jwm', '-f', ROOT / 'jwm.xml'], env=env))
+                show_x11()
+            return display, auth
+        time.sleep(0.1)
+    raise RuntimeError('X11 启动失败。请确认 Termux:X11 安卓应用与 termux-x11-nightly 版本匹配。')
+
+
+def launch(opts, run, children):
+    display, auth = start_display(opts, run, children)
+    home = run / 'home' if opts.smoke else PROFILE
+    home.mkdir(parents=True, exist_ok=True)
+    env = app_env(display, auth, home, run)
+    print(f'Linux QQ {VERSION} · {display} · 本机不支持 Chromium 沙箱，使用 --no-sandbox。', flush=True)
+    output = None if opts.verbose else sp.DEVNULL
+    qq = spawn([APP / 'qq', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
+                '--ozone-platform=x11', '--lang=zh-CN'], cwd=APP, env=env,
+               stdout=output, stderr=output)
+    children.append(qq)
+    if opts.smoke:
+        native = dict(os.environ, DISPLAY=display, XAUTHORITY=str(auth))
+        for _ in range(100):
+            if qq.poll() is not None:
+                break
+            if 'IsViewable' in window(native, '-name', 'QQ'):
+                time.sleep(2)
+                if qq.poll() is None and 'IsViewable' in window(native, '-name', 'QQ'):
+                    print('通过：QQ 窗口已映射并保持可见。')
+                    return 0
+            time.sleep(0.2)
+        raise RuntimeError('未观察到可见的 QQ 窗口。请加 --verbose 查看本机日志。')
+    print('从 QQ 托盘退出，或在 Termux 按 Ctrl+C。', flush=True)
+    while qq.poll() is None:
+        if children[0] is not qq and children[0].poll() is not None:
+            raise RuntimeError('Termux:X11 服务器已退出。')
+        time.sleep(0.5)
+    if qq.returncode:
+        raise RuntimeError(f'QQ 异常退出 ({qq.returncode})，可使用 qq --verbose 查看本机日志。')
+    return 0
+
+
+def existing(lock, opts):
+    owner = lock.read().split()
+    if len(owner) != 2 or not owner[0].isdigit() or owner[1] == 'smoke' or opts.smoke:
+        raise RuntimeError('QQ 正在启动、测试或安装，请稍后重试。')
+    if opts.stop:
+        # Never kill by name: signal only our still-running launcher, not other X servers.
+        pid = int(owner[0])
+        cmd = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+        if pid <= 1 or len(cmd) < 3 or Path(os.fsdecode(cmd[2])).resolve() != ROOT / 'qq':
+            raise RuntimeError('无法确认启动器身份，请从原终端手动退出。')
+        os.kill(pid, signal.SIGTERM)
+        print('已请求退出 QQ。')
+    elif owner[1] == 'managed':
+        print('QQ 已启动，正在切回 Termux:X11。')
+        show_x11()
+    else:
+        print('QQ 已启动，请切回原 X11 桌面。')
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Termux 版 Linux QQ 启动器')
+    parser.add_argument('--version', action='version', version=VERSION)
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument('--stop', action='store_true', help='请求正在运行的启动器退出')
+    action.add_argument('--check', action='store_true', help='检查 ELF 和原生依赖，不启动 QQ')
+    action.add_argument('--smoke', action='store_true', help='用 Xvfb 和临时配置验证窗口')
+    parser.add_argument('--legacy', action='store_true', help='使用 Termux:X11 旧版绘图方式')
+    parser.add_argument('--verbose', action='store_true', help='显示 QQ 日志，可能含隐私信息')
+    opts = parser.parse_args()
+    if opts.check:
+        return check()
+    os.umask(0o077)
+    with LOCK.open('a+') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.seek(0)
+            return existing(lock, opts)
+        lock.truncate(0)
+        if opts.stop:
+            print('QQ 未运行。')
+            return
+        mode = 'smoke' if opts.smoke else 'external' if os.environ.get('DISPLAY') else 'managed'
+        print(os.getpid(), mode, file=lock, flush=True)
+        children = []
+        with tempfile.TemporaryDirectory(prefix='qq-', dir=TMP) as temp:
+            try:
+                return launch(opts, Path(temp), children)
+            finally:
+                for proc in reversed(children):
+                    terminate(proc)
+                lock.truncate(0)
+
+
+if __name__ == '__main__':
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.default_int_handler)
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, RuntimeError, sp.SubprocessError) as error:
+        sys.exit(f'qq: {error}')

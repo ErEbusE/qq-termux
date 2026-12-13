@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<JWM>
+  <Desktops width="1" height="1">
+    <Background type="solid">#1d293b</Background>
+  </Desktops>
+  <FocusModel>click</FocusModel>
+  <Tray x="0" y="-1" height="36">
+    <TaskList maxwidth="300"/>
+    <Dock/>
+    <Clock format="%H:%M"/>
+  </Tray>
+  <TrayStyle>
+    <Font>Sans-11</Font>
+    <Foreground>#ffffff</Foreground>
+    <Background>#101828</Background>
+  </TrayStyle>
+  <Key mask="A" key="Tab">nextstacked</Key>
+  <Key mask="A" key="F4">close</Key>
+</JWM>

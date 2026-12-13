@@ -1,0 +1,7 @@
+.work/
+__pycache__/
+dist/
+*.deb
+*.apk
+*.tar
+*.log
